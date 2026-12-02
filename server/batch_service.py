@@ -33,24 +33,11 @@ from server.schemas import (
     BatchRecordsResponse,
     ChangeOut,
     EvaluationOut,
-    MetricsOut,
     TrendOut,
 )
-from server.service import config_store, history
+from server.service import _metrics_out, config_store, history
 
 logger = logging.getLogger("microbe.api.batch")
-
-
-def _metrics_out(metrics: metrics_mod.MetricsResult) -> MetricsOut:
-    return MetricsOut(
-        total=metrics.total,
-        species_count=metrics.species_count,
-        shannon_h=metrics.shannon_h,
-        margalef_d=metrics.margalef_d,
-        pielou_j=metrics.pielou_j,
-        dominant=list(metrics.dominant),
-        absolute=list(metrics.absolute),
-    )
 
 
 def _change_out(item: dict) -> ChangeOut:
@@ -97,7 +84,7 @@ def preview(text: str, start_time: str = "", interval_min: int = 0) -> BatchPrev
     for item in result.items:
         parsed = item.parsed
         valid = bool(parsed and parsed.species)
-        metrics = metrics_mod.compute(parsed.species) if valid else None
+        metrics = metrics_mod.compute_sample(parsed) if valid else None
         items.append(
             BatchItemOut(
                 index=item.index,
@@ -146,7 +133,7 @@ def import_batch(
 
     for item in valid_items:
         parsed = item.parsed
-        metrics = metrics_mod.compute(parsed.species)
+        metrics = metrics_mod.compute_sample(parsed)
         if metrics.species_count == 0 or metrics.total <= 0:
             warnings.append(f"第 {item.index} 段没有有效浓度，已跳过")
             continue
@@ -217,7 +204,7 @@ def import_batch(
                 record_id=rec_id,
                 sample_time=rec.sample_time,
                 time_source=rec.time_source,
-                metrics=_metrics_out(metrics_mod.compute(rec.species)),
+                metrics=_metrics_out(metrics_mod.compute_record(rec)),
             )
         )
 
@@ -238,7 +225,7 @@ def list_records(batch_id: str) -> BatchRecordsResponse:
 
     items: list[BatchRecordOut] = []
     for rec in records:
-        metrics = metrics_mod.compute(rec.species) if rec.species else None
+        metrics = metrics_mod.compute_record(rec) if rec.species else None
         items.append(
             BatchRecordOut(
                 record_id=rec.id or 0,
@@ -273,7 +260,10 @@ def _analyze_at(
 
     prior = [rec for rec in records[:target_index] if rec.species]
     previous = prior[-1] if prior else None
-    metrics = metrics_mod.compute(target.species)
+    parsed = parser_mod.parse(target.raw_text)
+    parsed.species = target.species
+    parsed.unit = target.unit or parsed.unit
+    metrics = metrics_mod.compute_sample(parsed)
     if metrics.species_count == 0 or metrics.total <= 0:
         raise HTTPException(status_code=422, detail="目标记录没有有效浓度")
 
@@ -306,15 +296,20 @@ def _analyze_at(
 
     # 关键：只用目标之前的记录，绝不包含未来数据。
     context = build_batch_context(prior, batch_id)
-    parsed = parser_mod.ParsedSample(
-        species=dict(target.species),
-        unit=target.unit,
-    )
+
     previous_time = (
         (previous.sample_time or previous.imported_at) if previous else ""
     )
     metrics_snapshot = _metrics_out(metrics).model_dump()
 
+    payload = analyzer_mod.build_payload(
+        parsed,
+        metrics,
+        changes,
+        trends,
+        previous_time,
+        history_context=context,
+    )
     config = None
     model = ""
     try:
@@ -322,14 +317,7 @@ def _analyze_at(
         model = config.model if config else ""
         analyzer = analyzer_mod.DeepSeekAnalyzer(config)
         analyzer.kb = knowledge_service
-        payload = analyzer_mod.build_payload(
-            parsed,
-            metrics,
-            changes,
-            trends,
-            previous_time,
-            history_context=context,
-        )
+
         case_context = case_service.context_for_payload(
             payload,
             exclude_ids={target.id} if target.id else set(),
@@ -344,7 +332,7 @@ def _analyze_at(
     except Exception as exc:
         logger.exception("批次 %s 第 %s 条 AI 分析失败", batch_id, target.id)
         analysis = AnalysisResult(
-            report="AI 分析失败，本次仅返回批次本地结果。",
+            report=analyzer_mod.DeepSeekAnalyzer.fallback_report(payload),
             evaluations=[],
             source="错误",
             error=f"{type(exc).__name__}: {exc}",
@@ -381,7 +369,7 @@ def _analyze_at(
         ),
     )
 
-    warnings: list[str] = []
+    warnings = list(parsed.warnings)
     if analysis.error:
         warnings.append(analysis.error)
     degraded = bool(analysis.error) or analysis.source == "本地模拟"

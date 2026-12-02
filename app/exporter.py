@@ -4,8 +4,7 @@
 
   1. 物种评价   —— 序号 | 物种 | 浓度 | 相对丰度 | 等级 | 较上次变化 | 综合评价 | 指导意见
   2. 检测概要   —— 一行一次检测的总体信息（时间/设备/物种数/H'/优势种群/趋势命中…）
-  3. AI 分析报告 —— 情况 / 变化 / 建议
-  4. 参考来源   —— RAG 检索到的书籍段落与页码
+  3. AI 分析报告 —— 评价结果 / 指导建议
 """
 from __future__ import annotations
 
@@ -17,6 +16,8 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+
+from app.reporting import without_citations
 
 HEAD_FILL = PatternFill("solid", fgColor="DCE6F1")
 HEAD_FONT = Font(bold=True)
@@ -71,7 +72,7 @@ def export(path, sample_time: str = "", parsed=None, metrics=None, analysis=None
         ws.append([
             i, _safe(r.name), round(r.concentration, 4), round(r.percent, 2), level,
             _safe(changes.get(r.name, "—")),
-            _safe(ev.comment) if ev else "", _safe(ev.advice) if ev else "",
+            _safe(without_citations(ev.comment)) if ev else "", _safe(without_citations(ev.advice)) if ev else "",
         ])
         if r.is_absolute:
             fill = ROW_ABS
@@ -93,7 +94,8 @@ def export(path, sample_time: str = "", parsed=None, metrics=None, analysis=None
     s = metrics.species_count
     _write_header(ws2, ["设备编号", "采样时间", "导出时间", "浓度单位", "浓度合计",
                         "物种种类数", "多样性指数H'", "丰富度指数D", "均匀度J",
-                        "优势种群", "绝对优势种群", "对比基准时间", "命中趋势规则"])
+                        "优势种群", "绝对优势种群", "对比基准时间", "命中趋势规则",
+                        "实测个体总数", "H′等级", "D等级", "J等级"])
     ws2.append([
         _safe(device or ""), _safe(sample_time or ""),
         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -102,6 +104,7 @@ def export(path, sample_time: str = "", parsed=None, metrics=None, analysis=None
         _safe("、".join(metrics.dominant)), _safe("、".join(metrics.absolute)),
         _safe(previous_time or "（无）"),
         _safe("；".join(f"{t.rule}（{t.detail}）" for t in trends) or "（无）"),
+        metrics.individual_count, metrics.shannon_grade, metrics.margalef_grade, metrics.pielou_grade,
     ])
     for cell in ws2[2]:
         cell.alignment = WRAP
@@ -110,30 +113,13 @@ def export(path, sample_time: str = "", parsed=None, metrics=None, analysis=None
     # ---- Sheet 3 AI 分析报告 ----
     ws3 = wb.create_sheet("AI分析报告")
     _write_header(ws3, ["分析来源", "报告正文"])
-    ws3.append([_safe(analysis.source), _safe(analysis.report)])
+    ws3.append([_safe(analysis.source), _safe(without_citations(analysis.report or ""))])
     ws3.cell(row=2, column=2).alignment = WRAP
     ws3.column_dimensions["A"].width = 18
     ws3.column_dimensions["B"].width = 100
     ws3.row_dimensions[2].height = 230
     if analysis.error:
         ws3.append(["调用异常", _safe(analysis.error)])
-
-    # ---- Sheet 4 参考来源 ----
-    references = getattr(analysis, "references", None) or []
-    if references:
-        ws4 = wb.create_sheet("参考来源")
-        _write_header(ws4, ["编号", "书名", "作者", "页码", "是否引用"])
-        for ref in references:
-            start = ref.get("page_start")
-            end = ref.get("page_end")
-            pages = f"{start}" if start == end else f"{start}-{end}"
-            ws4.append([
-                _safe(ref.get("label", "")), _safe(ref.get("book", "")),
-                _safe(ref.get("author", "")), pages,
-                "是" if ref.get("cited") else "",
-            ])
-            pass
-        _autosize(ws4, caps={2: 34, 3: 20})
 
     wb.save(path)
     return path

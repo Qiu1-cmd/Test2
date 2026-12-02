@@ -14,8 +14,12 @@ class MetricsOut(BaseModel):
     total: float
     species_count: int
     shannon_h: float
-    margalef_d: float
-    pielou_j: float
+    margalef_d: float | None
+    pielou_j: float | None
+    individual_count: int | None = None
+    shannon_grade: str | None = None
+    margalef_grade: str | None = None
+    pielou_grade: str | None = None
     dominant: list[str]
     absolute: list[str]
 

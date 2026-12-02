@@ -11,12 +11,12 @@ from server.schemas import (
     HistoryDetailResponse,
     HistoryListItem,
     HistoryListResponse,
-    MetricsOut,
     TrendOut,
     TrendPoint,
     TrendResponse,
 )
-from server.service import history
+from server.service import _metrics_out, history
+from app.reporting import without_citations
 
 
 def _feedback(rec_id: int) -> str:
@@ -48,19 +48,7 @@ def get_history(record_id: int) -> HistoryDetailResponse:
     rec = history.get(record_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"记录不存在：{record_id}")
-    if rec.metrics:
-        metrics = MetricsOut(**rec.metrics)
-    else:
-        m = metrics_mod.compute(rec.species)
-        metrics = MetricsOut(
-            total=m.total,
-            species_count=m.species_count,
-            shannon_h=m.shannon_h,
-            margalef_d=m.margalef_d,
-            pielou_j=m.pielou_j,
-            dominant=list(m.dominant),
-            absolute=list(m.absolute),
-        )
+    metrics = _metrics_out(metrics_mod.compute_record(rec))
     return HistoryDetailResponse(
         id=rec.id or 0,
         sample_time=rec.sample_time,
@@ -73,14 +61,14 @@ def get_history(record_id: int) -> HistoryDetailResponse:
         evaluations=[
             EvaluationOut(
                 species=str(item.get("species") or ""),
-                comment=str(item.get("comment") or ""),
-                advice=str(item.get("advice") or ""),
+                comment=without_citations(str(item.get("comment") or "")),
+                advice=without_citations(str(item.get("advice") or "")),
             )
             for item in (rec.evaluations or [])
         ],
-        report_text=rec.report,
+        report_text=without_citations(rec.report or ""),
         raw_text=rec.raw_text,
-        references=rec.references,
+        references=[],
         analysis_source=rec.analysis_source,
         error_text=rec.error_text,
         batch_id=rec.batch_id,

@@ -41,6 +41,7 @@ from app import history as history_mod
 from app import metrics as metrics_mod
 from app import parser as parser_mod
 from app import trend as trend_mod
+from app.reporting import metric_text, without_citations
 from app.api_client import ApiClient, ApiError
 from app.api_debug_dialog import ApiDebugDialog
 from app.api_dialog import ApiSettingsDialog
@@ -238,6 +239,12 @@ class MainWindow(QMainWindow):
         self.ui.btnMore.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def _setup_tables(self) -> None:
+        self._metric_summary = QLabel(self.ui.tabMetrics)
+        self._metric_summary.setWordWrap(True)
+        self.ui.metricsLayout.insertWidget(0, self._metric_summary)
+        self.ui.inputText.setPlaceholderText(
+            self.ui.inputText.placeholderText() + "\n\n如有原始计数，另起一行填写「实测个体总数：102」，用于计算丰富度 D。"
+        )
         t1 = self.ui.tblMetrics
         t1.setColumnCount(5)
         t1.setHorizontalHeaderLabels(["物种", "浓度", "相对丰度(%)", "优势种群", "绝对优势种群"])
@@ -640,10 +647,11 @@ class MainWindow(QMainWindow):
         self._trends = rec.trends or []
 
         if rec.species:
-            m = metrics_mod.compute(rec.species)
+            m = metrics_mod.compute_record(rec)
             self._fill_metrics(m)
             self._fill_evaluations(m, rec.evaluations or [])
         else:
+            self._metric_summary.clear()
             self.ui.tblMetrics.setRowCount(0)
             self.ui.tblEvaluations.setRowCount(0)
 
@@ -654,12 +662,17 @@ class MainWindow(QMainWindow):
                       f"{rec.error_text.splitlines()[0]}\n"
                       "（详见 data/last_error.txt）\n\n")
             text = banner + text
-        self._show_report(text, rec.references or [])
+        self._show_report(text)
         self._show_result_page()
         self.ui.btnExport.setEnabled(bool(rec.species))
         self._update_feedback_buttons()
 
     def _fill_metrics(self, metrics: metrics_mod.MetricsResult) -> None:
+        self._metric_summary.setText(
+            f"H′ {metric_text(metrics.shannon_h, metrics.shannon_grade)}    "
+            f"D {metric_text(metrics.margalef_d, metrics.margalef_grade)}    "
+            f"J {metric_text(metrics.pielou_j, metrics.pielou_grade)}"
+        )
         t = self.ui.tblMetrics
         t.setRowCount(len(metrics.rows))
         for i, r in enumerate(metrics.rows):
@@ -706,8 +719,8 @@ class MainWindow(QMainWindow):
                 QTableWidgetItem(f"{r.concentration:.3f}"),
                 QTableWidgetItem(f"{r.percent:.1f}"),
                 self._change_cell(r.name),
-                QTableWidgetItem(ev.get("comment") or "（无评价）"),
-                QTableWidgetItem(ev.get("advice") or ""),
+                QTableWidgetItem(without_citations(ev.get("comment") or "") or "（无评价）"),
+                QTableWidgetItem(without_citations(ev.get("advice") or "")),
             ]
             for j, item in enumerate(cells):
                 if 1 <= j <= 3:
@@ -725,22 +738,9 @@ class MainWindow(QMainWindow):
         # 必须在列宽确定之后再做行高，否则换行宽度变了文字会被截断
         t.resizeRowsToContents()
 
-    def _show_report(self, text: str, references: list | None = None) -> None:
-        """把「情况/变化/建议」各段拆开，并在末尾附上参考来源。"""
-        lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
-        body = "\n\n".join(lines)
-        if references:
-            ref_lines = ["────────  参考来源  ────────"]
-            for ref in references:
-                start, end = ref.get("page_start"), ref.get("page_end")
-                pages = f"第{start}页" if start == end else f"第{start}-{end}页"
-                flag = " ✔已引用" if ref.get("cited") else ""
-                ref_lines.append(
-                    f"[{ref.get('label', '')}] 《{ref.get('book', '')}》{pages}{flag}"
-                )
-
-            body = body + "\n\n\n" + "\n".join(ref_lines)
-        self.ui.txtReport.setPlainText(body)
+    def _show_report(self, text: str) -> None:
+        lines = [line.strip() for line in without_citations(text or "").splitlines() if line.strip()]
+        self.ui.txtReport.setPlainText("\n\n".join(lines))
 
     # ---------------- 分析流程 ----------------
     def on_analyze(self) -> None:
@@ -761,7 +761,7 @@ class MainWindow(QMainWindow):
             parsed.species = dlg.species
             parsed.strategy = (parsed.strategy or "") + " + 人工核对"
 
-        metrics = metrics_mod.compute(parsed.species)
+        metrics = metrics_mod.compute_sample(parsed)
         last = self.history.last()
         changes = trend_mod.compute_changes(
             parsed.species, last.species if last else None, parsed.change or None)
@@ -954,7 +954,7 @@ class MainWindow(QMainWindow):
             if not it.parsed or not it.parsed.species:
                 skipped += 1
                 continue
-            m = metrics_mod.compute(it.parsed.species)
+            m = metrics_mod.compute_sample(it.parsed)
             self.history.save(history_mod.Record(
                 species=it.parsed.species, unit=it.parsed.unit,
                 sample_time=it.sample_time, total=m.total,
@@ -979,7 +979,7 @@ class MainWindow(QMainWindow):
         if rec is None or not rec.species:
             QMessageBox.information(self, "提示", "请先在左侧选择一条记录")
             return
-        metrics = metrics_mod.compute(rec.species)
+        metrics = metrics_mod.compute_record(rec)
         parsed = parser_mod.ParsedSample(species=dict(rec.species), unit=rec.unit)
         analysis = analyzer_mod.AnalysisResult(
             report=rec.report,

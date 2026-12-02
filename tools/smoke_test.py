@@ -88,10 +88,18 @@ def test_pipeline():
     check("物种数 = 13", m.species_count == 13, str(m.species_count))
     check("浓度合计 = 3.515", abs(m.total - 3.515) < 1e-9, f"{m.total}")
     check("H' = 2.031", m.shannon_h == 2.031, str(m.shannon_h))
-    check("优势种群 4 个（Y>0.05）", len(m.dominant) == 4, str(len(m.dominant)))
-    check("优势种名单正确", set(m.dominant) == {"表壳虫", "扭曲管叶虫", "内管虫", "袋鞭虫"},
-          str(m.dominant))
-    check("Margalef 丰富度 D≈0.796", abs(m.margalef_d - 0.796) < 0.005, str(m.margalef_d))
+    check("优势种按 Y≥0.02 判定", len(m.dominant) == 10, str(m.dominant))
+    check("浓度样本缺少原始计数时 D 不可计算", m.margalef_d is None, str(m.margalef_d))
+    counted = metrics_mod.compute_sample(parser_mod.parse(SAMPLE_TEXT + "\n实测个体总数：102 个"))
+    check("13 种、102 个体的 Margalef D=2.595，等级为良",
+          counted.margalef_d == 2.595 and counted.margalef_grade == "良")
+    boundary = parser_mod.parse("钟虫：4，轮虫：96\n物种出现频率：钟虫：50%，轮虫：100%")
+    bm = metrics_mod.compute_sample(boundary)
+    check("优势度恰好为 0.02 时计入优势种", "钟虫" in bm.dominant)
+    check("H′、D、J 分级边界按判定表",
+          [metrics_mod.grade("shannon", x) for x in (0.999, 1, 1.5, 3)] == ["差", "中", "良", "优"]
+          and [metrics_mod.grade("margalef", x) for x in (1.499, 1.5, 2.5, 4)] == ["差", "中", "良", "优"]
+          and [metrics_mod.grade("pielou", x) for x in (0.399, 0.4, 0.6, 0.8, 1)] == ["差", "中", "良", "优", None])
     check("Pielou 均匀度 J≈0.792", abs(m.pielou_j - 0.792) < 0.005, str(m.pielou_j))
     check("绝对优势种群与仪器一致", set(m.absolute) == {"扭曲管叶虫", "表壳虫"}, str(m.absolute))
     return p, m
@@ -276,11 +284,9 @@ def test_api_config():
 
     # .env 兜底
     env_cfg = api_config_mod.ApiConfig.from_env()
-    check("能从 .env 读出配置", env_cfg is not None and bool(env_cfg.api_key),
-          (env_cfg.masked_key if env_cfg else "None"))
-
-    # 真实拉取模型列表
+    # 真实模型联网检查依赖本地配置。
     if env_cfg:
+        check("能从 .env 读出配置", bool(env_cfg.api_key))
         models, err = api_config_mod.fetch_models(env_cfg.base_url, env_cfg.api_key)
         check("拉取模型列表成功", not err and len(models) >= 1, f"{models}｜{err}")
 
@@ -398,9 +404,18 @@ def test_analyzer(p, m):
           f"最长 {max(lengths)} / 平均 {sum(lengths)//len(lengths)} 字")
 
     lines = [x for x in result.report.splitlines() if x.strip()]
-    check("报告为分段式", len(lines) >= 2, f"{len(lines)} 行")
-    check("首行是「情况：」", lines[0].startswith("情况：") if lines else False)
-    check("末几行是「建议：」", all(x.startswith("建议：") for x in lines[-3:]) if len(lines) >= 3 else False)
+    check("报告仅输出两段", len(lines) == 2, f"{len(lines)} 行")
+    check("评价结果不超过 100 字", bool(lines) and lines[0].startswith("评价结果：")
+          and 0 < len(lines[0].removeprefix("评价结果：")) <= 100)
+    check("指导建议不超过 50 字", len(lines) == 2 and lines[1].startswith("指导建议：")
+          and 0 < len(lines[1].removeprefix("指导建议：")) <= 50)
+    from app.reporting import validate_report
+    check("报告移除文献及引用编号", validate_report({
+        "evaluation": "指标稳定[R1]。\n参考来源：资料", "guidance": "据《测试资料》第2页，复核运行记录。"
+    }) == "评价结果：指标稳定。\n指导建议：复核运行记录。")
+    check("100 字评价和 50 字建议通过校验", validate_report({"evaluation": "稳" * 100, "guidance": "查" * 50}) is not None)
+    check("任一段超字数会被拒绝", validate_report({"evaluation": "稳" * 101, "guidance": "复核记录"}) is None
+          and validate_report({"evaluation": "指标稳定", "guidance": "查" * 51}) is None)
     return result
 
 
@@ -418,8 +433,6 @@ def test_export(p, m, result):
     from openpyxl import load_workbook
     wb = load_workbook(out)
     expected_sheets = ["物种评价", "检测概要", "AI分析报告"]
-    if getattr(result, "references", None):
-        expected_sheets.append("参考来源")
     check("sheet 结构", wb.sheetnames == expected_sheets, str(wb.sheetnames))
     ws = wb["物种评价"]
     want = ["序号", "物种", "浓度", "相对丰度(%)", "等级", "较上次变化", "综合评价", "指导意见"]
@@ -449,8 +462,9 @@ def test_gui():
     check("有模型下拉框", hasattr(win.ui, "comboProvider"))
     check("有「API 设置」按钮", hasattr(win.ui, "btnApiSettings"))
     check("下拉已填充", win.ui.comboProvider.count() >= 1, str(win.ui.comboProvider.count()))
-    check("下拉是「网关 / 模型」格式",
-          "/" in win.ui.comboProvider.itemText(0), win.ui.comboProvider.itemText(0))
+    check("下拉显示网关与模型或本地模拟状态",
+          any(x in win.ui.comboProvider.itemText(0) for x in ("/", "本地模拟", ".env")),
+          win.ui.comboProvider.itemText(0))
     check("旧的「设备编号」已移除", not hasattr(win.ui, "deviceInput"))
     check("旧的「清除历史记录」已移除", not hasattr(win.ui, "btnClearHistory"))
     check("预置记录已进列表", win.ui.sessionList.count() == 1, str(win.ui.sessionList.count()))

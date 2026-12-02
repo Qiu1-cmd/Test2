@@ -21,7 +21,8 @@ from pathlib import Path
 import requests
 
 from app.paths import ROOT
-from app.rag import KnowledgeBase, build_query, format_context, mark_cited
+from app.rag import KnowledgeBase, build_query, format_context
+from app.reporting import metric_text, report_text, validate_report, without_citations
 TEMPERATURE = 0.2          # 结论稳定性优先；想更灵活可调到 0.4
 
 SYSTEM_PROMPT = """你是污水处理厂活性污泥微生物镜检分析专家，精通各类指示生物在活性污泥法工艺判断中的意义。你服务的对象是专业人员，不需要科普基础概念。"""
@@ -31,7 +32,7 @@ STAGE1_TEMPLATE = """【本次检测数据】
 浓度单位：{unit}
 物种种类数：{species_count}
 Shannon 多样性 H'：{h}｜Pielou 均匀度 J：{evenness}｜Margalef 丰富度 D：{d}
-优势种群（相对丰度≥3%）：{dominant}
+优势种群（优势度 Y ≥ 0.02）：{dominant}
 绝对优势种群（相对丰度≥10%）：{absolute}
 
 各物种浓度与相对丰度（按浓度降序，共 {species_count} 种）：
@@ -64,8 +65,7 @@ Shannon 多样性 H'：{h}｜Pielou 均匀度 J：{evenness}｜Margalef 丰富�
 3. 如果某物种的「较上次变化」幅度显著（绝对值 ≥ 30%），或是本次新检出 / 本次消失，
    要在评价里点出这个变化及其含义；没有变化数据时不必强行提及；
    如果提供了历史序列上下文，可补充该物种在批次中的持续趋势，但不要把历史当成本次实测值；
-4. 如果使用了参考资料中的具体结论，在 comment 末尾用 [R1] 这样的编号标注来源；
-   没有使用就不要标注。只能引用上面列出的编号，不要编造资料中没有的内容；
+4. 可参考资料中的内容，输出不列文献、页码、编号或参考来源；
 5. 只输出 JSON，不要用 markdown 代码块包裹，不要有任何其它文字。"""
 
 # ---------------- 阶段二：综合报告 ----------------
@@ -93,27 +93,14 @@ Shannon 多样性 H'：{h}｜Pielou 均匀度 J：{evenness}｜Margalef 丰富�
 【任务】
 把这些零散的单物种评价，综合成一份整体判断。
 
-判断群落结构时，请在「情况」里结合 H'、J、D 三个指数说明：
-J 偏低说明群落被少数种垄断，D 偏低说明种类贫乏，二者与 H' 合起来反映系统稳定性。
+按输入给出的 H′、D、J 数值和等级评价。缺失的指标只说明无法计算，不自行估算或分级。
+评价结果概括总体运行状态、变化趋势及预测。有历史时区分持续变化和单次波动；资料不足时说明趋势或预测暂无法判断。
+指导建议聚焦本次数据支持的运行调整措施。少量检测数据不支持推断具体工艺参数时，提出复核和监测措施。
 
-**最关键的要求**：要主动找出多个物种**共同指向**的问题。
-例如有多条评价都提到"溶解氧偏低""污泥龄偏长""有机负荷偏高"，就把这一点单独提炼出来、
-明确指出它是本次的主要矛盾；不要只是把各物种结论罗列一遍。
-
-如果提供了历史序列上下文：请用历史判断“持续恶化、单次波动还是正在恢复”，
-不要把它当成多次独立报告来逐条复述；历史数据不足、时间间隔不均或缺少采样时间时要明确说明。
-
-【输出格式】严格按下面两段式，每一条各占一行，不要用 markdown 符号、不要加编号或小标题：
-
-情况：<一行，150~200 字。说明整体污泥状态、有机负荷水平、溶解氧状况、出水水质趋势，并明确指出主导因素>
-变化：<一行，120 字以内。说明与上次相比哪些物种发生了显著变化、命中了哪些趋势规则、意味着什么，并给出趋势判断。
-       **如果上面没有提供变化数据，就不要输出这一行**>
-建议：<一条建议，20~40 字>
-建议：<一条建议，20~40 字>
-
-（建议 2~4 条，每条单独一行。只依据上面给出的信息，不要编造任何数值。
-  如果某条判断引用了参考资料，在句末标注 [R1] 这样的编号；没有引用就不要标注。
-        引用时只写「据《书名》第X页」+ 一句话概括，**不要摘抄原文段落**。）"""
+只返回 JSON 对象，包含两个字符串字段：
+{{"evaluation": "评价正文，最多100字", "guidance": "建议正文，最多50字"}}
+字数包含标点和数字。字段正文不加标题，不列文献、页码、引用编号或参考来源。
+"""
 
 
 @dataclass
@@ -129,7 +116,7 @@ class AnalysisResult:
     evaluations: list[SpeciesEval] = field(default_factory=list)
     source: str = "本地模拟"
     error: str = ""
-    references: list[dict] = field(default_factory=list)
+    references: list[dict] = field(default_factory=list)  # 旧调用方兼容，公开输出为空
 
     def eval_map(self) -> dict[str, SpeciesEval]:
         return {e.species: e for e in self.evaluations}
@@ -381,9 +368,9 @@ class DeepSeekAnalyzer:
         return STAGE1_TEMPLATE.format(
             unit=payload["unit"] or "未提供",
             species_count=payload["species_count"],
-            h=payload["h"],
-            evenness=payload["evenness"],
-            d=payload.get("d", 0.0),
+            h=payload["h_display"],
+            evenness=payload["j_display"],
+            d=payload["d_display"],
             dominant="、".join(payload["dominant"]) or "（无）",
             absolute="、".join(payload["absolute"]) or "（无）",
             species_table=cls._species_table(payload),
@@ -429,9 +416,9 @@ class DeepSeekAnalyzer:
             changes=DeepSeekAnalyzer._changes_text(payload),
             trends=DeepSeekAnalyzer._trends_text(payload),
             species_count=payload["species_count"],
-            h=payload["h"],
-            evenness=payload["evenness"],
-            d=payload.get("d", 0.0),
+            h=payload["h_display"],
+            evenness=payload["j_display"],
+            d=payload["d_display"],
             dominant="、".join(payload["dominant"]) or "（无）",
             absolute="、".join(payload["absolute"]) or "（无）",
             history_context=payload.get("history_context") or "（无）",
@@ -449,65 +436,55 @@ class DeepSeekAnalyzer:
                 reference_block = format_context(refs)
 
         if not self.is_live:
-            return self._mock(payload, "未配置 DEEPSEEK_API_KEY", refs)
+            return self._mock(payload, "未配置 DEEPSEEK_API_KEY")
 
         # —— 阶段一 ——
         content, err = self._chat(
             self.build_stage1_prompt(payload, reference_block), json_mode=True,
             max_tokens=8000, label="阶段一：逐物种评价")
         if not content:
-            return self._mock(payload, err, refs)
+            return self._mock(payload, err)
         data = self._parse_json(content)
-        if data is None:
-            return self._mock(payload, "阶段一返回的不是合法 JSON", refs)
+        if not isinstance(data, dict) or not isinstance(data.get("species_evaluations"), list):
+            return self._mock(payload, "阶段一返回的不是合法 JSON")
 
         evals = [
             SpeciesEval(
                 species=str(it.get("species", "")).strip(),
-                comment=str(it.get("comment", "")).strip(),
-                advice=str(it.get("advice", "")).strip(),
+                comment=without_citations(str(it.get("comment") or "")),
+                advice=without_citations(str(it.get("advice") or "")),
             )
             for it in data.get("species_evaluations", [])
-            if it.get("species")
+            if isinstance(it, dict) and it.get("species")
         ]
         if not evals:
-            return self._mock(payload, "阶段一没有返回任何物种评价", refs)
+            return self._mock(payload, "阶段一没有返回任何物种评价")
 
         # —— 阶段二（必须看到阶段一的产出）——
-        report, err2 = self._chat(
-            self.build_stage2_prompt(payload, evals, reference_block), json_mode=False,
+        content, err2 = self._chat(
+            self.build_stage2_prompt(payload, evals, reference_block), json_mode=True,
             max_tokens=4000, label="阶段二：综合报告",
         )
-        if not report:
-            report = self._fallback_report(payload, evals)
-            err2 = err2 or "阶段二调用失败，已用本地模板兜底"
+        report = validate_report(self._parse_json(content)) if content else None
+        if report is None:
+            report = self.fallback_report(payload)
+            err2 = err2 or "阶段二报告不符合两段格式或字数要求，已用本地模板兜底"
 
-        if refs:
-            mark_cited(refs, content, report)
-        return AnalysisResult(
-            report=report,
-            evaluations=evals,
-            source="DeepSeek",
-            error=err or err2,
-            references=[r.to_dict() for r in refs],
-        )
+        return AnalysisResult(report=report, evaluations=evals, source="DeepSeek", error=err or err2)
 
-    # ---------------- 兜底 ----------------
     @staticmethod
-    def _fallback_report(payload: dict, evals: list[SpeciesEval]) -> str:
-        top = payload["rows"][0] if payload["rows"] else None
-        lines = [
-            f"情况：本次共检出 {payload['species_count']} 种微生物，多样性指数 H' 为 {payload['h']}"
-            f"（均匀度 {payload['evenness']}）。"
-            + (f"第一优势种为 {top['name']}，相对丰度 {top['percent']:.1f}%。" if top else "")
-        ]
-        for e in evals[:3]:
-            lines.append(f"建议：{e.advice}" if e.advice else f"建议：关注{e.species}的变化趋势。")
-        lines.append("（阶段二综合失败，以上建议由逐物种结果直接汇总，未经融合提炼。）")
-        return "\n".join(lines)
+    def fallback_report(payload: dict) -> str:
+        summary = (
+            f"检出{payload['species_count']}种。H′ {payload['h_display']}，"
+            f"D {payload['d_display']}，J {payload['j_display']}。"
+        )
+        if payload.get("changes"):
+            summary += "已记录较上次变化，持续趋势及预测待复检。"
+        else:
+            summary += "缺少可比数据，暂无法判断变化和预测。"
+        return report_text(summary, "复核样本和运行监测数据，结合后续检测决定调整措施。")
 
-    def _mock(self, payload: dict, reason: str = "", refs=None) -> AnalysisResult:
-        refs = refs or []
+    def _mock(self, payload: dict, reason: str = "") -> AnalysisResult:
         rows = payload["rows"]
         evals = []
         for r in rows:
@@ -517,18 +494,8 @@ class DeepSeekAnalyzer:
                 comment=f"本次相对丰度 {r['percent']:.1f}%，属{rank}。（模拟模式未接入大模型）",
                 advice="配置 DEEPSEEK_API_KEY 后可获得工艺建议。",
             ))
-        lines = [
-            f"情况：本次共检出 {payload['species_count']} 种微生物，多样性指数 H' 为 {payload['h']}，"
-            f"均匀度 {payload['evenness']}。"
-            + (f"第一优势种为 {rows[0]['name']}，相对丰度 {rows[0]['percent']:.1f}%。" if rows else "")
-            + "（本地模拟结果，未接入大模型。）"
-        ]
         return AnalysisResult(
-            report="\n".join(lines),
-            evaluations=evals,
-            source="本地模拟",
-            error=reason,
-            references=[r.to_dict() for r in refs],
+            report=self.fallback_report(payload), evaluations=evals, source="本地模拟", error=reason,
         )
 
 
@@ -538,7 +505,6 @@ def build_payload(parsed, metrics, changes: dict | None = None,
     import math
     s = metrics.species_count
     h_max = round(math.log(s), 3) if s > 1 else 0.0
-    evenness = round(metrics.shannon_h / h_max, 3) if h_max else 0.0
     changes = changes or {}
     rows = []
     for r in metrics.rows:
@@ -555,8 +521,11 @@ def build_payload(parsed, metrics, changes: dict | None = None,
         "species_count": s,
         "h": metrics.shannon_h,
         "h_max": h_max,
-        "evenness": metrics.pielou_j or evenness,
+        "evenness": metrics.pielou_j,
         "d": metrics.margalef_d,
+        "h_display": metric_text(metrics.shannon_h, metrics.shannon_grade),
+        "d_display": metric_text(metrics.margalef_d, metrics.margalef_grade),
+        "j_display": metric_text(metrics.pielou_j, metrics.pielou_grade),
         "dominant": metrics.dominant,
         "absolute": metrics.absolute,
         "previous_time": previous_time,

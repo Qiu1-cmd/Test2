@@ -78,7 +78,13 @@ Content-Type: text/plain; charset=utf-8
 ```
 
 成功返回 `metrics`、`changes`、`trends`、`evaluations`、`report_text`、
-`warnings`、`references`、`meta`。
+`warnings` 和 `meta`。`report_text` 包含评价结果（最多 100 字）和指导建议（最多 50 字）。
+两段均省略参考来源。旧客户端兼容字段 `references` 返回空数组。
+
+有原始计数时，在上述正文末尾另起一行填写 `实测个体总数：102`。仪器汇总记录只提供浓度时，
+从对应统计组的 `measureData` 取得合计，再附到本次请求正文。
+总数缺失或无效时，D 数值和等级为 `null`，`warnings` 说明原因。
+`metrics` 还包含实测总数和 H′、D、J 的独立等级字段。
 
 对这行样例，预期：
 
@@ -86,7 +92,7 @@ Content-Type: text/plain; charset=utf-8
 species_count = 13
 total = 3.67
 shannon_h = 1.538
-margalef_d = 0.794
+margalef_d = null
 pielou_j = 0.600
 ```
 

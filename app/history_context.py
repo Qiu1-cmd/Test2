@@ -10,9 +10,7 @@ from app import metrics as metrics_mod
 
 
 def _metric_values(rec) -> dict:
-    if rec.metrics:
-        return dict(rec.metrics)
-    m = metrics_mod.compute(rec.species)
+    m = metrics_mod.compute_record(rec)
     return {
         "total": m.total,
         "species_count": m.species_count,

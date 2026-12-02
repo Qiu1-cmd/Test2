@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.reporting import metric_text, without_citations
 from app.api_client import ApiClient
 
 
@@ -354,9 +355,9 @@ class ApiDebugDialog(QDialog):
                 f"总浓度：{metrics.get('total')}"
             )
             lines.append(
-                f"H'：{metrics.get('shannon_h')}    "
-                f"D：{metrics.get('margalef_d')}    "
-                f"J：{metrics.get('pielou_j')}"
+                f"H'：{metric_text(metrics.get('shannon_h'), metrics.get('shannon_grade'))}    "
+                f"D：{metric_text(metrics.get('margalef_d'), metrics.get('margalef_grade'))}    "
+                f"J：{metric_text(metrics.get('pielou_j'), metrics.get('pielou_grade'))}"
             )
             lines.append(
                 "优势种：" + "、".join(metrics.get("dominant") or [])
@@ -390,8 +391,9 @@ class ApiDebugDialog(QDialog):
         if evaluations:
             lines.append("【逐物种评价】")
             for item in evaluations:
-                lines.append(f"{item.get('species')}：{item.get('comment')}")
-                advice = item.get("advice")
+                comment = without_citations(str(item.get("comment") or ""))
+                lines.append(f"{item.get('species')}：{comment}")
+                advice = without_citations(str(item.get("advice") or ""))
                 if advice:
                     lines.append(f"  建议：{advice}")
             lines.append("")
@@ -399,21 +401,7 @@ class ApiDebugDialog(QDialog):
         report = data.get("report_text")
         if report:
             lines.append("【综合报告】")
-            lines.append(str(report))
-            lines.append("")
-
-        references = data.get("references") or []
-        if references:
-            lines.append("【参考来源】")
-            for ref in references:
-                start = ref.get("page_start")
-                end = ref.get("page_end")
-                pages = f"第{start}页" if start == end else f"第{start}-{end}页"
-                cited = " ✔已引用" if ref.get("cited") else ""
-                lines.append(
-                    f"[{ref.get('label', '')}] 《{ref.get('book', '')}》"
-                    f"{pages}{cited}"
-                )
+            lines.append(without_citations(str(report)))
             lines.append("")
 
         warnings = data.get("warnings") or []

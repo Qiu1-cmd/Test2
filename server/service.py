@@ -52,6 +52,10 @@ def _metrics_out(metrics: metrics_mod.MetricsResult) -> MetricsOut:
         shannon_h=metrics.shannon_h,
         margalef_d=metrics.margalef_d,
         pielou_j=metrics.pielou_j,
+        individual_count=metrics.individual_count,
+        shannon_grade=metrics.shannon_grade,
+        margalef_grade=metrics.margalef_grade,
+        pielou_grade=metrics.pielou_grade,
         dominant=list(metrics.dominant),
         absolute=list(metrics.absolute),
     )
@@ -84,7 +88,7 @@ def evaluate(
         detail = "；".join(parsed.warnings) or "没有识别到任何物种数据"
         raise HTTPException(status_code=422, detail=f"文本解析失败：{detail}")
 
-    metrics = metrics_mod.compute(parsed.species)
+    metrics = metrics_mod.compute_sample(parsed)
     if metrics.species_count == 0 or metrics.total <= 0:
         raise HTTPException(
             status_code=422,
@@ -135,6 +139,9 @@ def evaluate(
         )
     )
 
+    payload = analyzer_mod.build_payload(
+        parsed, metrics, changes, trends, previous_time
+    )
     config = None
     model = ""
     try:
@@ -143,9 +150,7 @@ def evaluate(
         analyzer = analyzer_mod.DeepSeekAnalyzer(config)
         # 用运行时知识库（内置 + 用户导入）替换默认只读索引
         analyzer.kb = knowledge_service
-        payload = analyzer_mod.build_payload(
-            parsed, metrics, changes, trends, previous_time
-        )
+
         # 历史案例只进提示词，不返回给客户端；用户点赞过的经验参考。
         case_context = case_service.context_for_payload(
             payload,
@@ -161,7 +166,7 @@ def evaluate(
     except Exception as exc:
         logger.exception("请求 %s 的 AI 分析失败", request_id)
         analysis = AnalysisResult(
-            report="AI 分析失败，本次仅返回指标与趋势结果。",
+            report=analyzer_mod.DeepSeekAnalyzer.fallback_report(payload),
             evaluations=[],
             source="错误",
             error=f"{type(exc).__name__}: {exc}",

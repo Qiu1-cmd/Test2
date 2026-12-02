@@ -198,7 +198,7 @@ analyzer.analyze(payload)      ← 内部两次 _chat()，见 §7
       │
       ▼
 AnalysisResult
-      ├ report: str                    「情况 / 变化 / 建议」纯文本
+      ├ report: str                    「评价结果 / 指导建议」纯文本
       ├ evaluations: list[SpeciesEval]
       ├ references: list[dict]
       ├ source: str                    "DeepSeek（deepseek-chat）" | "本地模拟"
@@ -268,7 +268,7 @@ class SpeciesMetric:
     relative: float        # 0~1
     dominance: float       # Y = (n_i/N) × f_i
 
-    @property is_dominant  # dominance > 0.05
+    @property is_dominant  # dominance >= 0.02
     @property is_absolute  # relative >= 0.10
     @property percent      # relative * 100，用于显示
 
@@ -286,7 +286,7 @@ class MetricsResult:
 
 **⚠️ 关键**：`compute(species, freq=None)` 的 `freq` 参数是多期数据才用的出现频率。**单样本时 `freq` 为空，`f_i` 取 1.0，于是 `dominance == relative`。** 这解释了为什么优势种判定等价于"相对丰度 > 5%"。
 
-`margalef_d` 的计算里 `N = total × 1e6`（把「10⁶ 个/L」换算成「个/L」）。**换单位这个指数就废了**，见 §11。
+在单条样本或批次内各条样本的正文另起一行填写 `实测个体总数：102`。D 以该原始计数计算。计数缺失或无效时，D 和对应等级为空。H′ 与 J 可继续由同一样本的物种浓度比例计算。
 
 ### 4.3 `Change` / `TrendHit`（`trend.py`）
 
@@ -496,21 +496,22 @@ for k, v in sorted(positive.items(), key=lambda x: -x[1]):
     rel = v / total
     dom = rel * freq.get(k, 1.0)        # ← f_i 缺省 1.0
 shannon = -Σ(rel * ln(rel))
-margalef = (S-1) / ln(total * 1e6)      # ← 单位换算在这里
+margalef = (S-1) / ln(实测个体总数)
 pielou  = shannon / ln(S)
 ```
 
 **阈值常量**在文件顶部：
 
 ```python
-THRESHOLD_DOMINANT = 0.05   # 《污水处理的生物相诊断》1.4.3
+THRESHOLD_DOMINANT = 0.02   # 优势度达到此值即可判为优势种
 THRESHOLD_ABSOLUTE = 0.10   # 本项目自定义，文献未定义
 ```
 
 **坑**：
 
 - `total <= 0` 时返回空结果（不要改成抛异常，界面会在空记录上调用）。
-- `ln(total * 1e6)` 中的 `1e6` 是硬编码的单位换算。**这是技术债**，见 §11。
+- `GRADE_THRESHOLDS` 集中存放 H′、D、J 的三级分界，以舍入前的值判定差、中、良、优。按方法表，J=1 保留数值，等级为空。
+- 同一汇总样本如有各物种的实测出现频率，可附加 `物种出现频率：钟虫：50%，轮虫：100%` 一行，覆盖全部检出物种。单次检测的检出物种缺省频率为 1。
 
 ---
 
@@ -625,7 +626,7 @@ analyze(payload)
   │    └ 失败 → _mock() 返回本地模拟，直接结束
   ├ 阶段二：_chat(build_stage2_prompt(...), json_mode=False, max_tokens=4000, label="阶段二")
   │    └ 失败 → _fallback_report()（用各物种 advice 拼模板）
-  └ mark_cited(refs, report, all_comments)   ← 回填 Reference.cited
+  └ 检查两段字数并清理引用标记
 ```
 
 **`_chat()` 的四层容错**（这是本项目最值得借鉴的一段）：
@@ -699,8 +700,7 @@ if self.path.exists():
 |---|---|
 | 物种评价 | 物种 / 浓度 / 相对丰度 / 等级 / 较上次变化 / 综合评价 / 指导意见 |
 | 检测概要 | 设备 / 采样时间 / 导出时间 / 单位 / 浓度合计 / 物种数 / H' / **D** / **J** / 优势种群 / 绝对优势种群 / 对比基准 / 命中趋势 |
-| AI 分析报告 | 情况 / 变化 / 建议 / 调用异常 |
-| 参考来源 | 编号 / 书名 / 作者 / 页码 / 是否引用（**不含原文**） |
+| AI 分析报告 | 评价结果 / 指导建议 / 调用异常 |
 
 **坑**：
 
@@ -808,7 +808,7 @@ main.py
       └ _show_record(rec)
           ├ _fill_metrics(compute(rec.species))      ① 计算指标
           ├ _fill_evaluations(...)                   ② 物种评价
-          ├ _show_report(rec.report, rec.references) ③ AI 报告 + 参考文献
+          ├ _show_report(rec.report) ③ 综合评价及指导建议
           │    └ 有 error_text？→ 顶部挂黄色横幅
           └ 切到 resultPage
 ```
@@ -881,25 +881,7 @@ main.py
 
 ### 7.3 阶段二
 
-| 项 | 值 |
-|---|---|
-| `json_mode` | `False`（要自然段） |
-| `max_tokens` | 4000 |
-| 输出格式 | 严格三行式：`情况：…` / `变化：…` / `建议：…`（2~4 条） |
-
-**硬约束**：
-
-- 情况 150~200 字，必须点明**主导因素**
-- 变化 120 字以内，**没有变化数据就必须省略这一行**
-- 禁止 markdown、禁止编号标题
-
-**最关键的一句提示词**：
-
-> 要主动找出多个物种**共同指向**的问题。例如多条评价都提到"溶解氧偏低"，就把这一点单独提炼出来、明确指出它是本次的主要矛盾；**不要只是把各物种结论罗列一遍**。
-
-以及加入 J/D 之后的解读指引：
-
-> J 偏低说明群落被少数种垄断，D 偏低说明种类贫乏，二者与 H' 合起来反映系统稳定性。
+阶段二以 JSON 返回 `evaluation` 和 `guidance`。前者最多 100 字，涵盖总体运行状态、变化趋势和预测。后者最多 50 字，聚焦运行调整措施。程序验证字段、字数和输出格式，结果不合格时使用本地模板并标记降级。知识库资料可进入模型上下文，公开报告、逐物种评价和导出省略引用及参考来源。
 
 ### 7.4 容错链（务必理解）
 
@@ -1060,7 +1042,6 @@ SUPPRESS_GUIDE   # 测试/截图时关掉
 | 6 | **单样本 `f_i = 1`** | 一次检测没有"样点频率"概念 | 优势种判定需要历史数据才有意义 |
 | 7 | **RAG 无索引时静默跳过** | 知识库是增强项不是必需项 | 没有书的用户完全无法使用 |
 | 8 | **只打包 pkl，不打包 PDF** | 版权 + 体积（440MB → 1.3MB） | 侵权风险 + 交付包巨大 |
-| 9 | **参考来源不显示原文** | OCR 噪声会毁掉观感（"Ｄ5 17.3 ｍｇ／Ｌ"） | 甲方觉得"这软件很粗糙" |
 | 10 | **数字列右对齐 + 等宽字体** | 数据表格的可读性 | 个位数对不齐，显得不专业 |
 | 11 | **`_mock()` 保留"本地模拟"字样** | 用户判断可信度的唯一依据 | 无法区分 AI 结果和模板 |
 | 12 | **两个 SQLite 库分开** | 配置和业务数据生命周期不同（配置要加密、要跟人走） | 迁移/备份变得复杂 |
@@ -1078,7 +1059,6 @@ SUPPRESS_GUIDE   # 测试/截图时关掉
 | 1 | **DPAPI 只支持 Windows** | `secure_store.py` | 上 Debian 服务端后 Key 明文落库 | 换 AES + 服务端密钥，或用系统 env |
 | 2 | **SQLite 不支持多进程并发写** | `history.py` | 桌面版 + 服务版同时跑会 `database is locked` | 开 WAL；或换 PostgreSQL |
 | 3 | **`last()` 不区分设备** | `history.py` | 多设备场景对比错误 | 按 `device` 过滤 |
-| 4 | **`margalef_d` 硬编码 ×1e6** | `metrics.py` | 换单位后指数失真 | 从 `unit` 解析倍率 |
 | 5 | **AI 调用同步阻塞在子线程** | `analyzer.py` | 单用户没问题，多并发会排队 | API 化时改 `asyncio` + 任务队列 |
 
 ### 🟡 中优先级
@@ -1206,7 +1186,7 @@ build_exe.bat
 | 术语 | 含义 |
 |---|---|
 | **生物相** | 活性污泥里微型动物（原生动物 + 后生动物）的种类和数量构成 |
-| **优势种** | 优势度 `Y > 0.05`，对群落起主导作用的物种 |
+| **优势种** | 优势度 `Y >= 0.02`，对群落起主导作用的物种 |
 | **绝对优势种** | 相对丰度 ≥ 10%（本项目自定义分档） |
 | **H'（Shannon）** | 多样性指数，兼顾种类数和均匀度 |
 | **D（Margalef）** | 丰富度指数，只看种类数相对个体数 |

@@ -27,8 +27,11 @@ _TRAILING_NOTE = re.compile(r"[（(][^（()）]{0,30}[）)]\s*$")
 
 # ---------- 元数据（不是物种的字段） ----------
 _EXTRA_RE = re.compile(
-    r"(物种种类数|多样性指数\s*H\s*['\u2019]?|绝对优势种群|优势种群|种群占比|较上次变化|采样时间|设备编号)\s*[:=]\s*"
+    r"(物种种类数|多样性指数\s*H\s*['\u2019\u2032]?|绝对优势种群|优势种群|种群占比|较上次变化|采样时间|设备编号)\s*[:=]\s*"
 )
+_COUNT_LINE = re.compile(r"^[ \t]*(?:实测个体总数|检测个体总数)[ \t]*[:=][ \t]*([^\r\n]*)", re.MULTILINE)
+_FREQUENCY_LINE = re.compile(r"^[ \t]*物种出现频率[ \t]*[:=][ \t]*([^\r\n]*)", re.MULTILINE)
+_FREQUENCY_ITEM = re.compile(r"([^:=]+)[:=]\s*((?:\d+(?:\.\d*)?|\.\d+))\s*(%)?")
 _UNIT_RE = re.compile(r"浓度单位\s*[(]\s*([^)]+?)\s*[)]")
 _CHANGE_RE = re.compile(r"([\u4e00-\u9fff·]{1,12})\s*([+-]?\d+(?:\.\d+)?)\s*%")
 
@@ -60,6 +63,8 @@ class ParsedSample:
     change: dict[str, float] = field(default_factory=dict)    # 文本自带的"较上次变化"(%)
     strategy: str = ""                                        # 用了哪种解析策略
     warnings: list[str] = field(default_factory=list)
+    individual_count: int | None = None
+    frequencies: dict[str, float] | None = None
 
     @property
     def total(self) -> float:
@@ -165,6 +170,18 @@ def parse(text: str) -> ParsedSample:
         return result
 
     raw = normalize(text)
+    count_lines = _COUNT_LINE.findall(raw)
+    raw = _COUNT_LINE.sub("", raw)
+    if count_lines:
+        count = re.fullmatch(r"([0-9]{1,15})\s*个?\s*[。.]?", count_lines[0].strip())
+        if len(count_lines) == 1 and count and int(count.group(1)) > 0:
+            result.individual_count = int(count.group(1))
+            result.extras["实测个体总数"] = str(result.individual_count)
+        else:
+            result.warnings.append("实测个体总数须为一行正整数，无法用于计算 D")
+
+    frequency_lines = _FREQUENCY_LINE.findall(raw)
+    raw = _FREQUENCY_LINE.sub("", raw)
 
     m = _UNIT_RE.search(raw)
     if m:
@@ -191,6 +208,23 @@ def parse(text: str) -> ParsedSample:
     else:
         result.strategy = "失败"
 
+    if frequency_lines:
+        frequencies = {}
+        for item in re.split(r"[,;]", frequency_lines[0]):
+            match = _FREQUENCY_ITEM.fullmatch(item.strip())
+            if not match:
+                break
+            name = normalize_name(match.group(1))
+            value = float(match.group(2)) / (100 if match.group(3) else 1)
+            if name in frequencies or not 0 < value <= 1:
+                break
+            frequencies[name] = value
+        else:
+            if len(frequency_lines) == 1 and set(frequencies) == {k for k, v in result.species.items() if v > 0}:
+                result.frequencies = frequencies
+        if result.frequencies is None:
+            result.warnings.append("物种出现频率须完整覆盖检出的物种，暂按单次检测的出现频率 1 计算")
+
     # 较上次变化（方案 A）
     prev_text = result.extras.get("较上次变化", "")
     if prev_text:
@@ -200,6 +234,8 @@ def parse(text: str) -> ParsedSample:
                 result.change[name] = float(m.group(2))
 
     _validate(result)
+    if result.total > 0 and not count_lines:
+        result.warnings.append("缺少实测个体总数，无法计算 Margalef 丰富度指数 D")
     return result
 
 
@@ -229,3 +265,5 @@ def _validate(result: ParsedSample) -> None:
 
     if result.total <= 0:
         result.warnings.append("浓度合计为 0，无法计算相对丰度")
+    elif result.individual_count is not None and result.individual_count < max(2, result.positive_count):
+        result.warnings.append("实测个体总数须大于 1 且不少于检出物种数，无法计算 D")
